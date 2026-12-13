@@ -7,6 +7,11 @@
 
 ---
 
+代理一键管理
+```bash
+bash -c "$(curl -fsSL https://tinyurl.com/m74hzcdp)"
+```
+
 ## 一键使用（统一入口）
 
 ### 1. 国内服务器加速（推荐）
