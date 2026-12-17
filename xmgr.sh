@@ -388,6 +388,10 @@ generate_uuid() {
     fi
 }
 
+generate_username() {
+    echo "u_$(openssl rand -hex 4)"
+}
+
 write_xray_config() {
     local init_uuid="$1"
     local init_name="$2"
@@ -950,10 +954,12 @@ install_flow() {
     read -rp "检测到本机公网 IP 为 [${SERVER_IP}]，直接回车确认或手动输入: " manual_ip
     [[ -n "$manual_ip" ]] && SERVER_IP="$manual_ip"
 
-    local init_uuid init_name
+    local init_uuid init_name default_name
     init_uuid=$(generate_uuid)
-    read -rp "请输入首个用户名称 (默认 admin): " init_name
-    init_name=${init_name:-admin}
+    default_name=$(generate_username)
+    read -rp "请输入首个用户名称 (回车默认随机: ${default_name}): " init_name
+    init_name=$(echo "$init_name" | tr -d '[:space:]')
+    init_name=${init_name:-$default_name}
 
     if [[ "$CORE" == "xray" ]]; then
         write_xray_config "$init_uuid" "$init_name"
@@ -1105,12 +1111,12 @@ user_management_menu() {
                 done < <(list_users_raw)
                 ;;
             2)
-                read -rp "请输入新用户名称 (如 user2): " new_name
+                local default_name new_name
+                default_name=$(generate_username)
+                read -rp "请输入新用户名称 (回车默认随机: ${default_name}): " new_name
                 new_name=$(echo "$new_name" | tr -d '[:space:]')
-                if [[ -z "$new_name" ]]; then
-                    echo -e "${RED}用户名不能为空！${PLAIN}"
-                    continue
-                fi
+                new_name=${new_name:-$default_name}
+
                 local new_uuid
                 new_uuid=$(generate_uuid)
                 read -rp "自动生成 UUID [${new_uuid}]，回车确认或手动输入: " custom_uuid
