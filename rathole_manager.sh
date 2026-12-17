@@ -38,6 +38,7 @@ else
 fi
 
 CERTS_DIR="${CONFIG_DIR}/certs"
+EXPORT_DIR="${CONFIG_DIR}/export"
 # 客户端 / 服务端配置分目录存放，避免同目录下互相混淆
 CLIENT_CONFIG_DIR="${CONFIG_DIR}/client"
 SERVER_CONFIG_DIR="${CONFIG_DIR}/server"
@@ -243,6 +244,15 @@ prompt_local_addr() {
         printf -v "$var_name" '%s' "$val"
         break
     done
+}
+
+get_public_ip() {
+    local ip=""
+    ip=$(curl -s4m 4 https://api.ipify.org 2>/dev/null || curl -s4m 4 https://ifconfig.me 2>/dev/null || curl -s4m 4 https://ip.sb 2>/dev/null || true)
+    if [[ -z "$ip" ]]; then
+        ip=$(curl -s6m 4 https://api64.ipify.org 2>/dev/null || true)
+    fi
+    printf '%s' "$ip"
 }
 
 # 生成 Noise 密钥对，写入全局变量 NOISE_PRIV_KEY / NOISE_PUB_KEY
@@ -938,6 +948,7 @@ add_config() {
                     noise_pub="$NOISE_PUB_KEY"
                 else
                     prompt_required "请输入服务端私钥 (local_private_key): " noise_priv
+                    read -rp "可选: 请输入对应的公钥 (用于后续一键导出客户端配置，留空跳过): " noise_pub
                 fi
             fi
 
@@ -956,6 +967,9 @@ type = "noise"
 [server.transport.noise]
 local_private_key = "${noise_priv}"
 EOF
+                if [[ -n "$noise_pub" ]]; then
+                    echo "# noise_public_key = \"${noise_pub}\"" >> "$target_file"
+                fi
             elif [[ "$transport_choice" == "3" ]]; then
                 echo -e "\n${CYAN}--- 服务端 TLS 证书载入方式 ---${NC}"
                 echo "1. 使用 PKCS#12 格式证书 (.p12 格式，官方预编译版推荐)"
@@ -1011,9 +1025,14 @@ EOF
             echo -e "${GREEN}✓ 服务端配置生成成功: ${target_file}${NC}"
             if [[ -n "$noise_pub" ]]; then
                 echo -e "${YELLOW}==============================================================${NC}"
-                echo -e "${BOLD}请妥善保存以下 Noise 公钥 (配置客户端 remote_public_key 时必填):${NC}"
+                echo -e "${BOLD}Noise 公钥 (已自动记录，可随时通过菜单 7 导出客户端配置):${NC}"
                 echo -e "${GREEN}${noise_pub}${NC}"
                 echo -e "${YELLOW}==============================================================${NC}"
+            fi
+
+            read -rp "是否立即根据此服务端配置导出对应的客户端配置？(Y/n): " exp_now
+            if [[ "$exp_now" != "n" && "$exp_now" != "N" ]]; then
+                export_client_from_server_file "$conf_name" "$target_file"
             fi
             ;;
 
@@ -1099,6 +1118,236 @@ EOF
             echo -e "${GREEN}✓ 客户端配置生成成功: ${target_file}${NC}"
             ;;
     esac
+}
+
+# ======================= 根据服务端配置导出客户端配置 =======================
+export_client_from_server_file() {
+    local conf_name="$1"
+    local server_file="$2"
+
+    if [[ ! -f "$server_file" ]]; then
+        echo -e "${RED}未找到服务端配置文件: ${server_file}${NC}"
+        return 1
+    fi
+
+    # 解析 [server] bind_addr 端口
+    local server_bind_addr="" server_port="2333"
+    server_bind_addr=$(awk '
+        /^\[server\]/ { in_s=1; next }
+        /^\[/ { in_s=0 }
+        in_s && /^[[:space:]]*bind_addr[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, ""); gsub(/["'\''[:space:]]/, ""); print; exit
+        }
+    ' "$server_file" || true)
+    if [[ "$server_bind_addr" == *:* ]]; then
+        server_port="${server_bind_addr##*:}"
+    fi
+
+    # 解析 [server.transport] type
+    local transport_type=""
+    transport_type=$(awk '
+        /^\[server\.transport\]/ { in_t=1; next }
+        /^\[/ { in_t=0 }
+        in_t && /^[[:space:]]*type[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, ""); gsub(/["'\''[:space:]]/, ""); print; exit
+        }
+    ' "$server_file" || true)
+
+    # 解析保存的 Noise 公钥注释
+    local saved_noise_pub=""
+    saved_noise_pub=$(awk '
+        /^[[:space:]]*#[[:space:]]*noise_public_key[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, ""); gsub(/["'\''[:space:]]/, ""); print; exit
+        }
+    ' "$server_file" || true)
+
+    # 解析所有 [server.services.<name>]
+    local -a svc_lines=()
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && svc_lines+=("$line")
+    done < <(awk '
+        function flush_svc() {
+            if (svc != "") {
+                if (stype == "") stype = "tcp"
+                print svc "|" stype "|" sbind "|" stoken
+            }
+        }
+        /^\[server\.services\.[^]]+\]/ {
+            flush_svc()
+            svc = $0
+            sub(/^\[server\.services\./, "", svc)
+            sub(/\].*$/, "", svc)
+            stype = ""; sbind = ""; stoken = ""
+            next
+        }
+        /^\[/ {
+            flush_svc()
+            svc = ""
+            next
+        }
+        svc != "" {
+            if ($0 ~ /^[[:space:]]*type[[:space:]]*=/) {
+                v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); gsub(/["'\''[:space:]]/, "", v); stype = v
+            } else if ($0 ~ /^[[:space:]]*bind_addr[[:space:]]*=/) {
+                v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); gsub(/["'\''[:space:]]/, "", v); sbind = v
+            } else if ($0 ~ /^[[:space:]]*token[[:space:]]*=/) {
+                v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); gsub(/["'\''[:space:]]/, "", v); stoken = v
+            }
+        }
+        END { flush_svc() }
+    ' "$server_file" || true)
+
+    if [[ ${#svc_lines[@]} -eq 0 ]]; then
+        echo -e "${RED}未能从 ${server_file} 中解析到任何 [server.services.*] 配置！${NC}"
+        return 1
+    fi
+
+    echo -e "\n${CYAN}>>> 正在为服务端 [${conf_name}] 生成匹配的客户端配置 <<<${NC}"
+    local detected_ip="" server_host=""
+    detected_ip=$(get_public_ip)
+    if [[ -n "$detected_ip" ]]; then
+        read -rp "服务端公网 IP 或域名 [默认 ${detected_ip}]: " server_host
+        server_host=${server_host:-$detected_ip}
+    else
+        prompt_required "请输入服务端公网 IP 或域名 (例如 example.com): " server_host
+    fi
+    [[ "$server_host" == *:* && "$server_host" != \[*\] ]] && server_host="[${server_host}]"
+
+    local noise_pub_for_client="" tls_extra_line=""
+    if [[ "$transport_type" == "noise" ]]; then
+        if [[ -n "$saved_noise_pub" ]]; then
+            noise_pub_for_client="$saved_noise_pub"
+            echo -e "${GREEN}✓ 已自动读取对应的 Noise 公钥${NC}"
+        else
+            echo -e "${YELLOW}提示: 该服务端配置未记录 Noise 公钥注释，请手动输入（留空将写入占位符）:${NC}"
+            read -rp "服务端 Noise 公钥 (remote_public_key): " noise_pub_for_client
+            [[ -z "$noise_pub_for_client" ]] && noise_pub_for_client="<请填入服务端Noise公钥>"
+        fi
+    elif [[ "$transport_type" == "tls" ]]; then
+        echo -e "\n检测到服务端使用 TLS，请选择客户端验证方式:"
+        echo "1. 默认权威 CA 校验 (使用域名连接时推荐)"
+        echo "2. 指定 SNI 域名 (使用 IP 连接域名证书时使用)"
+        echo "3. 指定私有根证书路径 (自签名证书)"
+        read -rp "请选择 [1-3, 默认 1]: " exp_tls_mode
+        exp_tls_mode=${exp_tls_mode:-1}
+        case "$exp_tls_mode" in
+            2)
+                prompt_required "请输入预期域名 (hostname): " exp_sni
+                tls_extra_line="hostname = \"${exp_sni}\""
+                ;;
+            3)
+                prompt_required "请输入根证书路径 (trusted_root): " exp_ca
+                tls_extra_line="trusted_root = \"${exp_ca}\""
+                ;;
+        esac
+    fi
+
+    local client_toml=""
+    client_toml="# Rathole Client Configuration (Exported from server/${conf_name}.toml)
+[client]
+remote_addr = \"${server_host}:${server_port}\""
+
+    if [[ "$transport_type" == "noise" ]]; then
+        client_toml="${client_toml}
+
+[client.transport]
+type = \"noise\"
+
+[client.transport.noise]
+remote_public_key = \"${noise_pub_for_client}\""
+    elif [[ "$transport_type" == "tls" ]]; then
+        client_toml="${client_toml}
+
+[client.transport]
+type = \"tls\"
+
+[client.transport.tls]"
+        if [[ -n "$tls_extra_line" ]]; then
+            client_toml="${client_toml}
+${tls_extra_line}"
+        fi
+    fi
+
+    echo -e "\n${BLUE}请确认各转发服务的本地目标地址 (local_addr，直接回车使用默认值):${NC}"
+    local item="" s_name="" s_type="" s_bind="" s_token="" def_port="" def_local="" in_local=""
+    for item in "${svc_lines[@]}"; do
+        IFS='|' read -r s_name s_type s_bind s_token <<< "$item"
+        def_port="80"
+        [[ "$s_bind" == *:* ]] && def_port="${s_bind##*:}"
+        def_local="127.0.0.1:${def_port}"
+
+        read -rp "  服务 [${s_name}] (${s_type}) 的本地地址 [默认 ${def_local}]: " in_local
+        in_local=$(echo "$in_local" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        if [[ -z "$in_local" ]]; then
+            in_local="$def_local"
+        elif [[ "$in_local" =~ ^[0-9]+$ ]]; then
+            in_local="127.0.0.1:${in_local}"
+        fi
+
+        client_toml="${client_toml}
+
+[client.services.${s_name}]
+type = \"${s_type}\"
+local_addr = \"${in_local}\"
+token = \"${s_token}\""
+    done
+
+    echo -e "\n${GREEN}================ 生成的客户端配置 (${conf_name}) ================${NC}"
+    printf '%s\n' "$client_toml"
+    echo -e "${GREEN}==================================================================${NC}"
+
+    read -rp "是否将该客户端配置保存为文件以便下载？(Y/n): " save_exp
+    if [[ "$save_exp" != "n" && "$save_exp" != "N" ]]; then
+        mkdir -p "$EXPORT_DIR"
+        local out_file="${EXPORT_DIR}/${conf_name}-client.toml"
+        printf '%s\n' "$client_toml" > "$out_file"
+        echo -e "${GREEN}✓ 已保存至: ${out_file}${NC}"
+    fi
+}
+
+export_client_config() {
+    echo -e "\n${BLUE}--- 根据服务端配置导出客户端配置 ---${NC}"
+    local names=() files=()
+    local f=""
+    for f in "$SERVER_CONFIG_DIR"/*.toml; do
+        [[ -e "$f" ]] || continue
+        names+=("$(basename "$f" .toml)")
+        files+=("$f")
+    done
+
+    if [[ ${#names[@]} -eq 0 ]]; then
+        echo -e "${YELLOW}当前没有任何服务端配置文件 (${SERVER_CONFIG_DIR})，请先添加服务端配置！${NC}"
+        return
+    fi
+
+    echo "现有服务端配置清单:"
+    local idx=0
+    for ((idx=0; idx<${#names[@]}; idx++)); do
+        echo -e "  [${CYAN}$((idx+1))${NC}] ${names[$idx]}"
+    done
+    echo "----------------------------------------"
+
+    read -rp "请选择要导出客户端配置的服务端 [输入序号或名称, 0 取消]: " exp_input
+    [[ "$exp_input" == "0" || -z "$exp_input" ]] && return
+
+    local sel_idx=-1
+    if [[ "$exp_input" =~ ^[0-9]+$ ]] && (( exp_input >= 1 && exp_input <= ${#names[@]} )); then
+        sel_idx=$((exp_input - 1))
+    else
+        for ((idx=0; idx<${#names[@]}; idx++)); do
+            if [[ "${names[$idx]}" == "$exp_input" ]]; then
+                sel_idx=$idx
+                break
+            fi
+        done
+    fi
+
+    if (( sel_idx < 0 )); then
+        echo -e "${RED}未找到指定服务端配置: ${exp_input}${NC}"
+        return
+    fi
+
+    export_client_from_server_file "${names[$sel_idx]}" "${files[$sel_idx]}"
 }
 
 # ======================= 追加转发端口/服务 =======================
@@ -1575,10 +1824,11 @@ menu() {
         echo " 4. 删除配置文件并清理服务"
         echo " 5. 服务启停控制与状态看板 (支持运行/自启管理)"
         echo " 6. Acme.sh 证书申请与管理 (支持 PKCS#12 转换与续期挂载)"
-        echo " 7. 完整卸载 Rathole (停止并删除所有实例服务/单元/二进制)"
+        echo " 7. 导出客户端配置 (根据服务端配置自动生成)"
+        echo " 8. 完整卸载 Rathole (停止并删除所有实例服务/单元/二进制)"
         echo " 0. 退出"
         echo "=========================================="
-        read -rp "请输入操作编号 [0-7 默认: 0]: " choice
+        read -rp "请输入操作编号 [0-8 默认: 0]: " choice
         choice="${choice:-0}"
 
         case "$choice" in
@@ -1588,7 +1838,8 @@ menu() {
             4) delete_config || true ;;
             5) manage_services || true ;;
             6) acme_manager || true ;;
-            7) uninstall_rathole || true ;;
+            7) export_client_config || true ;;
+            8) uninstall_rathole || true ;;
             0)
                 echo "退出脚本。"
                 exit 0
