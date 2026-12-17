@@ -45,7 +45,6 @@ CLIENT_SERVICE_FILE="${SYSTEMD_DIR}/rathole-client@.service"
 SERVER_SERVICE_FILE="${SYSTEMD_DIR}/rathole-server@.service"
 
 # ======================= 交互状态文本辅助函数 =======================
-# 执行身份说明文本 (Root 系统级 / 普通用户 用户级)
 rathole_mode_text() {
     if [[ "$IS_ROOT" == true ]]; then
         printf 'Root (系统级服务)'
@@ -54,12 +53,10 @@ rathole_mode_text() {
     fi
 }
 
-# 是否已安装 (以可执行文件为准)
 rathole_installed() {
     [[ -x "$BIN_PATH" ]]
 }
 
-# 版本号文本 (仅保留版本号, 未安装或解析失败时输出 未安装)
 rathole_version_text() {
     local out=""
     if rathole_installed; then
@@ -74,7 +71,6 @@ rathole_version_text() {
     fi
 }
 
-# 配置文件数量 (client + server 子目录)
 rathole_config_count() {
     local count=0 f=""
     for f in "$CLIENT_CONFIG_DIR"/*.toml "$SERVER_CONFIG_DIR"/*.toml; do
@@ -84,7 +80,6 @@ rathole_config_count() {
     printf '%s' "$count"
 }
 
-# 指定角色子目录下的配置数量
 rathole_config_count_role() {
     local dir="$1" count=0 f=""
     for f in "$dir"/*.toml; do
@@ -94,7 +89,6 @@ rathole_config_count_role() {
     printf '%s' "$count"
 }
 
-# 汇总所有实例名 (配置文件为准, systemd 单元兜底, 去重排序)
 rathole_instance_names() {
     local -a names=()
     local f="" name="" unit=""
@@ -122,8 +116,6 @@ rathole_instance_names() {
     printf '%s\n' "${names[@]}" | sort -u
 }
 
-# 统计实例状态: 输出 "运行中数 实例总数 已自启数"
-# 同一实例名对应 client/server 两个单元, 任一运行即视为该实例运行中
 rathole_instance_stats() {
     local -a names=()
     local name="" unit="" running=0 total=0 enabled=0 is_run=false is_en=false
@@ -158,7 +150,6 @@ rathole_instance_stats() {
     printf '%s %s %s\n' "$running" "$total" "$enabled"
 }
 
-# 实例运行状态文本
 rathole_service_state_text() {
     if ! rathole_installed; then
         printf '%b' "${YELLOW}未安装${NC}"
@@ -184,7 +175,6 @@ rathole_service_state_text() {
     fi
 }
 
-# 实例开机自启状态文本
 rathole_boot_state_text() {
     if ! rathole_installed; then
         printf '%b' "${YELLOW}未安装${NC}"
@@ -255,7 +245,33 @@ prompt_local_addr() {
     done
 }
 
-# 解析 acme.sh 中的 ReloadCmd（自动处理 Base64 编码格式）
+# 生成 Noise 密钥对，写入全局变量 NOISE_PRIV_KEY / NOISE_PUB_KEY
+generate_noise_keypair() {
+    NOISE_PRIV_KEY=""
+    NOISE_PUB_KEY=""
+
+    if ! rathole_installed; then
+        echo -e "${RED}未检测到已安装的 rathole 二进制文件 (${BIN_PATH})，无法自动生成密钥！${NC}"
+        return 1
+    fi
+
+    local key_out=""
+    if ! key_out=$("$BIN_PATH" --genkey 2>&1); then
+        echo -e "${RED}执行 rathole --genkey 失败: ${key_out}${NC}"
+        return 1
+    fi
+
+    NOISE_PRIV_KEY=$(printf '%s\n' "$key_out" | awk '/Private Key:/{getline; gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, ""); print; exit}')
+    NOISE_PUB_KEY=$(printf '%s\n' "$key_out" | awk '/Public Key:/{getline; gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, ""); print; exit}')
+
+    if [[ -z "$NOISE_PRIV_KEY" || -z "$NOISE_PUB_KEY" ]]; then
+        echo -e "${RED}解析 rathole --genkey 输出失败，原始输出如下:${NC}"
+        echo "$key_out"
+        return 1
+    fi
+    return 0
+}
+
 parse_reload_cmd() {
     local raw_cmd="$1"
     if [[ "$raw_cmd" =~ __ACME_BASE64__START_(.+)__ACME_BASE64__END_ ]]; then
@@ -360,7 +376,6 @@ ExecStart=/usr/local/bin/rathole -s /etc/rathole/server/%i.toml
 WantedBy=multi-user.target
 EOF
 
-        # 兼容性软链接：若系统历史残留 /usr/bin/rathole 路径，避免报错
         if [[ -f "/usr/local/bin/rathole" && ! -f "/usr/bin/rathole" ]]; then
             ln -sf /usr/local/bin/rathole /usr/bin/rathole 2>/dev/null || true
         fi
@@ -406,7 +421,6 @@ EOF
 }
 
 # ======================= 旧版扁平配置自动迁移 =======================
-# 历史版本把 client / server 的 .toml 直接放在 $CONFIG_DIR 下，这里按角色归档到 client/ 与 server/
 RATHOLE_MIGRATED_COUNT=0
 migrate_flat_rathole_configs() {
     local f="" name="" dest="" role_hint=""
@@ -437,7 +451,6 @@ migrate_flat_rathole_configs() {
     fi
 }
 
-# 迁移后重启仍在运行的实例，使其加载新的 -c / -s 配置路径
 restart_instances_after_migration() {
     [[ "$RATHOLE_MIGRATED_COUNT" -gt 0 ]] || return 0
     local name="" unit="" state="" restarted=0
@@ -787,7 +800,7 @@ install_or_update() {
         local raw_ver
         raw_ver=$("$BIN_PATH" -V 2>&1 || true)
         local parsed_ver
-        parsed_ver=$(echo "$raw_ver" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+        parsed_ver=$(echo "$raw_ver" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
 
         if [[ -n "$parsed_ver" ]]; then
             current_ver="v${parsed_ver}"
@@ -810,12 +823,27 @@ install_or_update() {
         fi
     fi
 
+    local arch_raw="" asset_name=""
+    arch_raw=$(uname -m)
+    case "$arch_raw" in
+        x86_64|amd64)
+            asset_name="rathole-x86_64-unknown-linux-gnu.zip"
+            ;;
+        aarch64|arm64)
+            asset_name="rathole-aarch64-unknown-linux-musl.zip"
+            ;;
+        *)
+            echo -e "${RED}暂不支持的 CPU 架构: ${arch_raw}${NC}"
+            return
+            ;;
+    esac
+
     mkdir -p "$(dirname "$BIN_PATH")"
 
-    local raw_download_url="https://github.com/${GITHUB_REPO}/releases/download/${LATEST_TAG}/rathole-x86_64-unknown-linux-gnu.zip"
+    local raw_download_url="https://github.com/${GITHUB_REPO}/releases/download/${LATEST_TAG}/${asset_name}"
     local proxy_download_url="${DOWNLOAD_PROXY}${raw_download_url}"
 
-    echo -e "${BLUE}通过下载代理拉取: ${proxy_download_url}${NC}"
+    echo -e "${BLUE}通过下载代理拉取 (${arch_raw}): ${proxy_download_url}${NC}"
 
     local tmp_dir
     tmp_dir=$(mktemp -d)
@@ -878,7 +906,7 @@ add_config() {
     transport_choice=${transport_choice:-1}
 
     echo -e "\n选择首个转发服务的协议类型:"
-    echo "说明: 即使底层使用 TLS 隧道，Rathole 仍可在隧道内部多路复用转发 UDP 流量"
+    echo "说明: 即使底层使用 TLS/Noise 隧道，Rathole 仍可在隧道内部多路复用转发 UDP 流量"
     echo "1. TCP"
     echo "2. UDP"
     read -rp "输入协议类型 [1-2, 默认 1]: " proto_choice
@@ -893,6 +921,26 @@ add_config() {
             prompt_required "对外暴露公网监听端口 (bind_addr 端口, 例如 8080): " svc_bind_port
             prompt_required "服务共享鉴权密钥 (token): " svc_token
 
+            local noise_priv="" noise_pub=""
+            if [[ "$transport_choice" == "2" ]]; then
+                echo -e "\n${CYAN}--- 服务端 Noise 密钥配置 ---${NC}"
+                echo "1. 自动生成新的 Noise 密钥对 (推荐)"
+                echo "2. 手动输入已有的 local_private_key"
+                read -rp "请选择 [1-2, 默认 1]: " noise_mode
+                noise_mode=${noise_mode:-1}
+
+                if [[ "$noise_mode" == "1" ]]; then
+                    if ! generate_noise_keypair; then
+                        echo -e "${YELLOW}自动生成失败，请先安装 Rathole 或改用手动输入私钥。${NC}"
+                        return
+                    fi
+                    noise_priv="$NOISE_PRIV_KEY"
+                    noise_pub="$NOISE_PUB_KEY"
+                else
+                    prompt_required "请输入服务端私钥 (local_private_key): " noise_priv
+                fi
+            fi
+
             cat <<EOF > "$target_file"
 # Rathole Server Configuration
 [server]
@@ -904,11 +952,14 @@ EOF
 
 [server.transport]
 type = "noise"
+
+[server.transport.noise]
+local_private_key = "${noise_priv}"
 EOF
             elif [[ "$transport_choice" == "3" ]]; then
                 echo -e "\n${CYAN}--- 服务端 TLS 证书载入方式 ---${NC}"
-                echo "1. 使用 PKCS#12 格式证书 (.p12 格式)"
-                echo "2. 使用 PEM 格式证书 (.cer / .crt 和 .key 文件)"
+                echo "1. 使用 PKCS#12 格式证书 (.p12 格式，官方预编译版推荐)"
+                echo "2. 使用 PEM 格式证书 (.cer / .crt 和 .key，仅限 rustls 编译版)"
                 read -rp "请选择证书载入格式 [1-2, 默认 1]: " cert_format
                 cert_format=${cert_format:-1}
 
@@ -926,9 +977,10 @@ EOF
 
 [server.transport]
 type = "tls"
-[server.transport.tls.pkcs12]
-path = "${p12_path}"
-password = "${p12_pwd}"
+
+[server.transport.tls]
+pkcs12 = "${p12_path}"
+pkcs12_password = "${p12_pwd}"
 EOF
                 else
                     echo "正在检索 ${ACME_HOME} 中的证书..."
@@ -941,6 +993,7 @@ EOF
 
 [server.transport]
 type = "tls"
+
 [server.transport.tls]
 cert = "${tls_cert}"
 key = "${tls_key}"
@@ -956,6 +1009,12 @@ bind_addr = "0.0.0.0:${svc_bind_port}"
 token = "${svc_token}"
 EOF
             echo -e "${GREEN}✓ 服务端配置生成成功: ${target_file}${NC}"
+            if [[ -n "$noise_pub" ]]; then
+                echo -e "${YELLOW}==============================================================${NC}"
+                echo -e "${BOLD}请妥善保存以下 Noise 公钥 (配置客户端 remote_public_key 时必填):${NC}"
+                echo -e "${GREEN}${noise_pub}${NC}"
+                echo -e "${YELLOW}==============================================================${NC}"
+            fi
             ;;
 
         2)
@@ -965,6 +1024,12 @@ EOF
             prompt_required "首个转发服务名称 (须与服务端一致): " svc_name
             prompt_local_addr "本地目标服务地址 (支持输入 3389 或 127.0.0.1:3389): " local_addr
             prompt_required "服务共享鉴权密钥 (token, 须与服务端一致): " svc_token
+
+            local noise_remote_pub=""
+            if [[ "$transport_choice" == "2" ]]; then
+                echo -e "\n${CYAN}--- 客户端 Noise 公钥配置 ---${NC}"
+                prompt_required "请输入服务端的 Noise 公钥 (remote_public_key): " noise_remote_pub
+            fi
 
             cat <<EOF > "$target_file"
 # Rathole Client Configuration
@@ -977,6 +1042,9 @@ EOF
 
 [client.transport]
 type = "noise"
+
+[client.transport.noise]
+remote_public_key = "${noise_remote_pub}"
 EOF
             elif [[ "$transport_choice" == "3" ]]; then
                 echo -e "\n${CYAN}--- 客户端 TLS 证书验证与 SNI 设定 ---${NC}"
@@ -993,8 +1061,9 @@ EOF
 
 [client.transport]
 type = "tls"
+
 [client.transport.tls]
-trusted_root = "${custom_sni}"
+hostname = "${custom_sni}"
 EOF
                         ;;
                     3)
@@ -1003,6 +1072,7 @@ EOF
 
 [client.transport]
 type = "tls"
+
 [client.transport.tls]
 trusted_root = "${custom_ca_path}"
 EOF
@@ -1012,6 +1082,7 @@ EOF
 
 [client.transport]
 type = "tls"
+
 [client.transport.tls]
 EOF
                         ;;
@@ -1034,7 +1105,7 @@ EOF
 append_service_config() {
     echo -e "\n${BLUE}--- 向现有配置追加转发端口/服务 ---${NC}"
     local roles=() names=() files=()
-    local f="" n=""
+    local f=""
     for f in "$CLIENT_CONFIG_DIR"/*.toml; do
         [[ -e "$f" ]] || continue
         roles+=("client"); names+=("$(basename "$f" .toml)"); files+=("$f")
@@ -1129,7 +1200,7 @@ EOF
         echo -e "${GREEN}✓ 服务端映射 [${new_svc_name}] 已成功追加到 ${target_file}${NC}"
         
         local unit_name="rathole-server@${conf_name}"
-        if [[ $($SYSTEMCTL_CMD is-active "$unit_name" 2>/dev/null) == "active" ]]; then
+        if $SYSTEMCTL_CMD is-active --quiet "$unit_name" 2>/dev/null; then
             read -rp "检测到该服务正在运行，是否立即重启使其生效？(Y/n): " restart_now
             if [[ "$restart_now" != "n" && "$restart_now" != "N" ]]; then
                 $SYSTEMCTL_CMD restart "$unit_name"
@@ -1151,7 +1222,7 @@ EOF
         echo -e "${GREEN}✓ 客户端映射 [${new_svc_name}] 已成功追加到 ${target_file}${NC}"
 
         local unit_name="rathole-client@${conf_name}"
-        if [[ $($SYSTEMCTL_CMD is-active "$unit_name" 2>/dev/null) == "active" ]]; then
+        if $SYSTEMCTL_CMD is-active --quiet "$unit_name" 2>/dev/null; then
             read -rp "检测到该服务正在运行，是否立即重启使其生效？(Y/n): " restart_now
             if [[ "$restart_now" != "n" && "$restart_now" != "N" ]]; then
                 $SYSTEMCTL_CMD restart "$unit_name"
@@ -1165,7 +1236,7 @@ EOF
 delete_config() {
     echo -e "\n${BLUE}--- 删除 Rathole 配置文件 ---${NC}"
     local roles=() names=() files=()
-    local f="" n=""
+    local f=""
     for f in "$CLIENT_CONFIG_DIR"/*.toml; do
         [[ -e "$f" ]] || continue
         roles+=("client"); names+=("$(basename "$f" .toml)"); files+=("$f")
@@ -1340,7 +1411,6 @@ manage_services() {
     fi
 
     local op_name="${names[$op_idx]}"
-    local selected_file="${files[$op_idx]}"
     local detected_role="Server"
     local target_unit="rathole-server@${op_name}"
     if [[ "${roles[$op_idx]}" == "client" ]]; then
@@ -1437,7 +1507,6 @@ uninstall_rathole() {
         [[ -n "$name" ]] || continue
         units+=("rathole-server@${name}")
     done
-    # 兜底补充：配置文件已被删除但 systemd 单元仍残留的情况
     while IFS= read -r unit; do
         [[ -n "$unit" ]] || continue
         units+=("$unit")
@@ -1456,6 +1525,9 @@ uninstall_rathole() {
     $SYSTEMCTL_CMD daemon-reload 2>/dev/null || true
     $SYSTEMCTL_CMD reset-failed 'rathole-client@*' 'rathole-server@*' 2>/dev/null || true
     rm -f "$BIN_PATH"
+    if [[ "$IS_ROOT" == true && -L "/usr/bin/rathole" ]]; then
+        rm -f /usr/bin/rathole
+    fi
 
     echo "[3/4] 处理配置目录 (含 certs 与 PKCS#12 产物)..."
     local del_conf=""
